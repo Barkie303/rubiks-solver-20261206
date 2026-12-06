@@ -1,7 +1,8 @@
-// Near-optimal Rubik's Cube solver (Kociemba two-phase, optimal-seeking).
-// The cubie model is derived from 3D sticker geometry: every face turn is an
-// integer rotation of cubie positions and sticker normals, so no move table
-// is copied from anywhere. Search budgets are node counts (deterministic).
+// Near-optimal Rubik's Cube solver: Kociemba's two-phase method pushed
+// toward optimality. The cubie model comes from 3D sticker geometry —
+// each face turn is an integer rotation of cubie positions and sticker
+// normals, derived here rather than copied from a table. All search
+// budgets are node counts, so every run is deterministic.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -312,28 +313,42 @@ function bfsSC() {
   // Frontier grouped by slice value, so table writes for one move stay
   // inside a single 40 KB row of the table (cache-friendly).
   const table = new Uint8Array(495 * 40320).fill(255);
-  let frontier = [];
-  for (let a = 0; a < 495; a++) frontier.push([]);
+  let fC = new Int32Array(1); fC[0] = 0;
+  let fOff = new Int32Array(496);
+  for (let a = SLICE_GOAL + 1; a < 496; a++) fOff[a] = 1;
   table[SLICE_GOAL * 40320] = 0;
-  frontier[SLICE_GOAL].push(0);
+  let tmpS = new Int32Array(1024), tmpC = new Int32Array(1024);
+  const cnt = new Int32Array(495);
   for (let d = 1; ; d++) {
-    let any = false;
-    const next = [];
-    for (let a = 0; a < 495; a++) next.push([]);
+    cnt.fill(0);
+    let tn = 0;
     for (let a = 0; a < 495; a++) {
-      const group = frontier[a];
-      if (group.length === 0) continue;
+      const gs = fOff[a], ge = fOff[a + 1];
+      if (gs === ge) continue;
       const aBase = a * 18;
       for (let m = 0; m < 18; m++) {
-        const na = sliceMove[aBase + m], base = na * 40320, ng = next[na];
-        for (let i = 0; i < group.length; i++) {
-          const nb = cornerMove[group[i] * 18 + m];
-          if (table[base + nb] === 255) { table[base + nb] = d; ng.push(nb); any = true; }
+        const na = sliceMove[aBase + m], base = na * 40320;
+        for (let i = gs; i < ge; i++) {
+          const nb = cornerMove[fC[i] * 18 + m];
+          const idx = base + nb;
+          if (table[idx] === 255) {
+            table[idx] = d;
+            if (tn === tmpS.length) {
+              const nS = new Int32Array(tmpS.length * 2), nC = new Int32Array(tmpC.length * 2);
+              nS.set(tmpS); nC.set(tmpC); tmpS = nS; tmpC = nC;
+            }
+            tmpS[tn] = na; tmpC[tn] = nb; tn++; cnt[na]++;
+          }
         }
       }
     }
-    if (!any) break;
-    frontier = next;
+    if (tn === 0) break;
+    const nOff = new Int32Array(496);
+    for (let a = 0; a < 495; a++) nOff[a + 1] = nOff[a] + cnt[a];
+    const nC = new Int32Array(tn);
+    const pos = Int32Array.from(nOff);
+    for (let i = 0; i < tn; i++) nC[pos[tmpS[i]]++] = tmpC[i];
+    fC = nC; fOff = nOff;
   }
   return table;
 }
@@ -448,6 +463,7 @@ function phase2Solve(c, u, s, maxBound, prevFace, out) {
 }
 // Phase-1 candidate scratch, per depth, ordered by child phase-1 bound.
 const s1m = new Int32Array(MAXD * 18), s1t = new Int32Array(MAXD * 18), s1f = new Int32Array(MAXD * 18);
+const s1A = new Int32Array(MAXD * 18), s1B = new Int32Array(MAXD * 18);
 const s1s = new Int32Array(MAXD * 18), s1c = new Int32Array(MAXD * 18), s1lb = new Int32Array(MAXD * 18);
 const s1p1 = new Int32Array(MAXD * 18), s1sc = new Int32Array(MAXD * 18);
 const t1m = new Int32Array(18), t1t = new Int32Array(18), t1f = new Int32Array(18), t1s = new Int32Array(18);
@@ -569,20 +585,10 @@ function improveSearch(cubie, limit, budget) {
   };
 
   function dfsD1(depth, t, f, s, c, prevFace, d1target, lb, sc) {
-    tick();
+    if (++nodeCount > nodeBudget) throw ABORT;
     if (depth + lb > d1target) return;
     if (depth + sc >= best) return;
     if (depth + prunTF[t * 2048 + f] >= best) return;
-    // Phase-2-aware prune: the joint G1-metric corner/edge bounds overstate
-    // the true remaining cost by only a little (phase-1 moves fix corners
-    // somewhat faster than phase-2 moves), so with a small slack they cut
-    // subtrees whose G1 landings would all have long phase 2s.
-    {
-      const ep = epBuf[depth];
-      const spg = spGenOf(ep);
-      const est = Math.max(prunCS[c * 24 + spg], prunES[udGenOf(ep) * 24 + spg]);
-      if (depth + est >= best) return;
-    }
     if (lb === 0 && depth === d1target) {
       const ep = epBuf[depth];
       const u = getUDEdgePerm(ep), sp = getSlicePerm(ep);
@@ -600,12 +606,44 @@ function improveSearch(cubie, limit, budget) {
       return;
     }
     if (depth >= d1target) return;
-    const n = genPhase1(depth, t, f, s, c, prevFace, d1target, best - 1);
+    // Inline child generation, insertion-sorted by an estimated total.
     const off = depth * 18;
+    const nearG1 = depth >= d1target - 4;
+    const srcEp = epBuf[depth];
+    let n = 0;
+    for (let m = 0; m < 18; m++) {
+      const face = (m / 3) | 0;
+      if (!moveAllowed(face, prevFace)) continue;
+      const nt = twistMove[t * 18 + m], nf = flipMove[f * 18 + m], ns = sliceMove[s * 18 + m];
+      const nlb = p1lbOf(nt, nf, ns);
+      if (depth + 1 + nlb > d1target) continue;
+      const nc = cornerMove[c * 18 + m];
+      const nsc = prunSC[ns * 40320 + nc];
+      if (depth + 1 + nsc >= best) continue;
+      let est = 0;
+      if (nearG1) {
+        const M = MOVES[m].ep;
+        for (let k = 0; k < 12; k++) childEp[k] = srcEp[M[k]];
+        const spg = spGenOf(childEp);
+        est = Math.max(prunCS[nc * 24 + spg], prunES[udGenOf(childEp) * 24 + spg]);
+      }
+      const key = (nlb + est) * 32 + nsc;
+      const pA = nt | (nf << 12) | (ns << 23);
+      const pB = nc | (nlb << 17) | (nsc << 22);
+      let j = n - 1;
+      while (j >= 0 && s1lb[off + j] > key) {
+        s1m[off + j + 1] = s1m[off + j]; s1lb[off + j + 1] = s1lb[off + j];
+        s1A[off + j + 1] = s1A[off + j]; s1B[off + j + 1] = s1B[off + j];
+        j--;
+      }
+      s1m[off + j + 1] = m; s1lb[off + j + 1] = key;
+      s1A[off + j + 1] = pA; s1B[off + j + 1] = pB;
+      n++;
+    }
     for (let i = 0; i < n; i++) {
-      const m = s1m[off + i];
+      const m = s1m[off + i], pA = s1A[off + i], pB = s1B[off + i];
       stepEp(depth, m); path1[depth] = m;
-      dfsD1(depth + 1, s1t[off + i], s1f[off + i], s1s[off + i], s1c[off + i], (m / 3) | 0, d1target, s1p1[off + i], s1sc[off + i]);
+      dfsD1(depth + 1, pA & 4095, (pA >> 12) & 2047, pA >>> 23, pB & 131071, (m / 3) | 0, d1target, (pB >> 17) & 31, pB >> 22);
     }
   }
   try {
@@ -690,13 +728,6 @@ const ROT_X90 = (v) => [v[0], -v[2], v[1]];
 const ROT_X90_INV = (v) => [v[0], v[2], -v[1]];
 const ROT_Z_90 = (v) => [v[1], -v[0], v[2]];
 const ROT_Z_90_INV = (v) => [-v[1], v[0], v[2]];
-const ROT_X_90 = (v) => [v[0], v[2], -v[1]];
-const ROT_X_90_INV = (v) => [v[0], -v[2], v[1]];
-const ROT_Z90 = (v) => [-v[1], v[0], v[2]];
-const ROT_Z90_INV = (v) => [v[1], -v[0], v[2]];
-const ROT_Y90 = (v) => [v[2], v[1], -v[0]];
-const ROT_Y90_INV = (v) => [-v[2], v[1], v[0]];
-const ROT_Y180 = (v) => [-v[0], v[1], -v[2]];
 const ROTATIONS = [
   [ROT_X90, ROT_X90_INV], [ROT_Z_90, ROT_Z_90_INV],
 ];
@@ -712,9 +743,9 @@ function solves(cubie, moves) {
 
 // Per-cube node budgets (deterministic; calibrated so ten hard cubes stay
 // well inside the 60 s limit on this machine).
-const BUDGET_ORIG = 1600000;
-const BUDGET_INV = 1200000;
-const BUDGET_ROT = 350000;
+const BUDGET_ORIG = 2000000;
+const BUDGET_INV = 1300000;
+const BUDGET_ROT = 400000;
 const DEBUG = process.env.MAKEFUN_DEBUG === '1';
 function solveCube(cubie) {
   if (isSolvedCubie(cubie)) return [];
